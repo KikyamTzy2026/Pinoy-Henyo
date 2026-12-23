@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Pinoy Henyo – Multiplayer P2P</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap');
+    body { font-family: 'Poppins', sans-serif; overscroll-behavior: none; }
+    .card-select { transition: all 0.2s; }
+    .card-select:hover:not(.disabled) { transform: scale(1.03); }
+    .card-select.disabled { opacity: 0.4; pointer-events: none; filter: grayscale(0.7); }
+    .timer-urgent { animation: pulse 0.7s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.5} }
+    .mock-text { animation: bounceIn 0.4s; }
+    @keyframes bounceIn {
+      0%{transform:scale(0.4);opacity:0} 70%{transform:scale(1.08)} 100%{transform:scale(1);opacity:1}
+    }
+    #timerDisplay { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-gradient-to-br from-blue-900 via-indigo-900 to-purple-900 min-h-screen text-white">
+  <div id="app" class="min-h-screen flex flex-col items-center justify-center p-3 sm:p-4"></div>
+
+<script>
+/* =========================================================
+   PINOY HENYO – Multiplayer P2P (Hardened Connection)
+   ========================================================= */
+
+const WORDS = [
+  "Adobo","Sinigang","Lechon","Pancit","Halo-Halo","Balut","Kare-Kare",
+  "Jeepney","Tricycle","Bahay Kubo","Barong Tagalog","Tsinelas","Sari-Sari",
+  "Mangga","Sampaguita","Anahaw","Bayani","Bayanihan","Fiesta","Parol",
+  "Tinikling","Kundiman","Harana","Lola","Lolo","Ate","Kuya",
+  "Mabuhay","Salamat","Pasensya","Gigil","Kilig","Diskarte",
+  "Taho","Turon","Puto","Bibingka","Suman","Longganisa","Tocino",
+  "Bangus","Tilapia","Calamansi","Ube","Niyog","Saging","Langka",
+  "Mayon","Chocolate Hills","Boracay","Palawan","Intramuros","Quiapo",
+  "Manila","Cebu","Davao","Baguio","Vigan","Iloilo","Tacloban",
+  "Aswang","Tikbalang","Kapre","Manananggal","Duwende","Nuno",
+  "Bayong","Payong","Pandesal","Siopao","Siomai","Lumpia",
+  "Buko","Buko Juice","Sago't Gulaman","Fishball","Isaw",
+  "Tito","Tita","Ninong","Ninang","Compadre","Kumare",
+  "Japan","Korea","China","America","Canada","Australia","Spain",
+  "Italy","France","Germany","Brazil","Mexico","Thailand","Vietnam",
+  "Singapore","Malaysia","Indonesia","India","Egypt","Dubai",
+  "Tokyo","Seoul","Beijing","New York","Paris","London","Rome",
+  "Hawaii","Alaska","California","Texas","Florida"
+];
+
+const MOCKS = [
+  "Ang bagal ninyo! Parang antok na antok kayo!",
+  "Hala! 2 minutes na, wala pa rin? Naku naman!",
+  "Bakit ang tagal? Kailangan ba ng dictionary?",
+  "Grabe, even the aswang is faster than you two!",
+  "Timeout na! Balik kayo sa elementary!",
+  "Ang hina ninyo! Practice muna kayo next time!",
+  "Hindi kayo ready! Mas mabilis pa ang jeepney!",
+  "Naku po, sayang ang oras. Next round better!",
+  "Parang natutulog kayo! Gising!",
+  "Walang kwenta! Mas madali pa ang crossword!"
+];
+
+const MODE_SIZE = { '1v1': 2, '2v2': 4, '5v5': 10 };
+
+const S = {
+  screen: 'nickname',
+  nickname: localStorage.getItem('ph_nick') || '',
+  roomCode: '',
+  isHost: false,
+  mode: '1v1',
+  myId: null,
+  players: {},
+  teamA: [],
+  teamB: [],
+  myTeam: null,
+  activeGuesserId: null,
+  word: '',
+  timeLeft: 120,
+  tagTimeLeft: 15,
+  timer: null,
+  messages: [],
+  won: false,
+  elapsed: 0,
+  leaderboard: JSON.parse(localStorage.getItem('ph_lb') || '[]'),
+  peer: null,
+  conns: {},
+  conn: null,
+  statusMsg: '',
+  connecting: false
+};
+
+function pickWord(){ return WORDS[Math.floor(Math.random()*WORDS.length)]; }
+function fmt(s){ return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
+function mock(){ return MOCKS[Math.floor(Math.random()*MOCKS.length)]; }
+function saveLB(){ localStorage.setItem('ph_lb', JSON.stringify(S.leaderboard)); }
+function uid(){ return 'p' + Math.random().toString(36).slice(2,9); }
+
+function broadcast(msg){
+  if(S.isHost){
+    Object.values(S.conns).forEach(c => {
+      try { if(c && c.open) c.send(msg); } catch(e){}
+    });
+  } else if(S.conn && S.conn.open){
+    try { S.conn.send(msg); } catch(e){}
+  }
+}
+
+function updateTimerOnly(){
+  const el = document.getElementById('timerDisplay');
+  if(el){
+    el.textContent = fmt(S.timeLeft);
+    el.className = 'text-2xl font-bold ' + (S.timeLeft<=30 ? 'text-red-400 timer-urgent' : 'text-yellow-300');
+  }
+  const tagEl = document.getElementById('tagTimer');
+  if(tagEl) tagEl.textContent = S.tagTimeLeft + 's';
+}
+
+function render(){
+  const qVal = document.getElementById('qIn')?.value || '';
+  const gVal = document.getElementById('gIn')?.value || '';
+  const focused = document.activeElement?.id;
+
+  const app = document.getElementById('app');
+  let h = '';
+
+  if(S.screen==='nickname'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 sm:p-8 max-w-md w-full shadow-2xl border border-white/20">
+      <div class="text-center mb-6">
+        <h1 class="text-3xl sm:text-4xl font-extrabold bg-gradient-to-r from-yellow-300 to-orange-400 bg-clip-text text-transparent">🇵🇭 Pinoy Henyo</h1>
+        <p class="text-white/70 mt-2 text-sm">Multiplayer • Peer-to-Peer</p>
+      </div>
+      <label class="block text-sm font-medium text-white/80 mb-2">Create your Nickname</label>
+      <input id="nick" type="text" maxlength="14" placeholder="e.g. JuanDelaCruz"
+        class="w-full px-4 py-3 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400 text-lg mb-4"
+        value="${S.nickname}" />
+      <button onclick="setNick()" class="w-full py-3 rounded-xl bg-gradient-to-r from-yellow-400 to-orange-500 text-gray-900 font-bold text-lg shadow-lg">
+        Name and Play! 🎮
+      </button>
+      <p class="text-center text-white/50 text-xs mt-5">1v1 • 2v2 • 5v5</p>
+    </div>`;
+  }
+  else if(S.screen==='menu'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 sm:p-8 max-w-md w-full shadow-2xl border border-white/20">
+      <div class="text-center mb-6">
+        <h1 class="text-2xl sm:text-3xl font-extrabold text-yellow-300">Kumusta, ${S.nickname}!</h1>
+        <p class="text-white/70 mt-1 text-sm">Choose mode then Create or Join</p>
+      </div>
+      <div class="grid grid-cols-3 gap-2 mb-5">
+        ${['1v1','2v2','5v5'].map(m=>`
+          <button onclick="S.mode='${m}';render()" class="py-3 rounded-xl font-bold text-sm ${S.mode===m?'bg-yellow-400 text-gray-900':'bg-white/15 hover:bg-white/25'}">${m}</button>`).join('')}
+      </div>
+      <div class="space-y-3">
+        <button onclick="createRoom()" class="w-full py-3.5 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold text-lg shadow-lg">
+          🏠 Create Room (${S.mode})
+        </button>
+        <button onclick="S.screen='join';render()" class="w-full py-3.5 rounded-xl bg-gradient-to-r from-blue-400 to-indigo-500 text-white font-bold text-lg shadow-lg">
+          🔗 Join Room
+        </button>
+        <button onclick="S.screen='leaderboard';render()" class="w-full py-2.5 rounded-xl bg-white/15 border border-white/20 font-semibold text-sm">
+          🏆 Leaderboard (Top 3)
+        </button>
+      </div>
+    </div>`;
+  }
+  else if(S.screen==='create'){
+    const needed = MODE_SIZE[S.mode];
+    const count = Object.keys(S.players).length;
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 max-w-md w-full shadow-2xl border border-white/20 text-center">
+      <h2 class="text-xl font-bold text-yellow-300 mb-1">Room Ready • ${S.mode}</h2>
+      <p class="text-white/60 text-sm mb-3">Ibahagi ang code na ito</p>
+      <div class="bg-black/40 rounded-2xl py-4 px-3 mb-3">
+        <p class="text-lg sm:text-xl font-extrabold tracking-wide text-yellow-300 break-all select-all">${S.roomCode}</p>
+      </div>
+      <button onclick="copyCode()" class="mb-4 px-4 py-1.5 rounded-lg bg-white/20 text-sm">📋 Copy Code</button>
+      <p class="text-white/70 text-sm mb-2">Players: <b>${count}</b> / ${needed}</p>
+      <div class="text-left bg-black/20 rounded-xl p-3 mb-4 max-h-36 overflow-y-auto text-sm space-y-1">
+        ${Object.values(S.players).map(p=>`<div class="${p.id===S.myId?'text-yellow-300':''}">• ${p.name}${p.id===S.myId?' (You)':''}</div>`).join('') || '<div class="text-white/40">Waiting for players...</div>'}
+      </div>
+      ${S.statusMsg ? `<p class="text-red-300 text-xs mb-2">${S.statusMsg}</p>` : ''}
+      ${count >= needed ? `
+        <button onclick="startLobby()" class="w-full py-3 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold">
+          Start Game →
+        </button>` : `
+        <div class="flex justify-center gap-1.5 mb-2">
+          <div class="w-2 h-2 bg-yellow-400 rounded-full animate-bounce"></div>
+          <div class="w-2 h-2 bg-yellow-400 rounded-full animate-bounce" style="animation-delay:.12s"></div>
+          <div class="w-2 h-2 bg-yellow-400 rounded-full animate-bounce" style="animation-delay:.24s"></div>
+        </div>
+        <p class="text-white/50 text-xs">Waiting for more players...</p>`}
+      <button onclick="leave()" class="mt-4 text-white/50 text-sm underline">Cancel</button>
+    </div>`;
+  }
+  else if(S.screen==='join'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 max-w-md w-full shadow-2xl border border-white/20">
+      <h2 class="text-xl font-bold text-yellow-300 mb-5 text-center">Join a Room</h2>
+      <input id="codeIn" type="text" placeholder="Paste room code here"
+        class="w-full px-4 py-3 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400 text-center mb-4" />
+      ${S.connecting ? `<p class="text-center text-yellow-300 text-sm mb-3 animate-pulse">Connecting... please wait</p>` : ''}
+      ${S.statusMsg ? `<p class="text-center text-red-300 text-xs mb-3">${S.statusMsg}</p>` : ''}
+      <button onclick="joinRoom()" ${S.connecting?'disabled':''} class="w-full py-3 rounded-xl bg-gradient-to-r from-blue-400 to-indigo-500 text-white font-bold ${S.connecting?'opacity-50':''}">
+        ${S.connecting ? 'Connecting...' : 'Join Room'}
+      </button>
+      <button onclick="S.screen='menu';S.statusMsg='';S.connecting=false;render()" class="w-full mt-3 text-white/50 text-sm underline">Back</button>
+    </div>`;
+  }
+  else if(S.screen==='lobby'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 max-w-md w-full shadow-2xl border border-white/20 text-center">
+      <h2 class="text-xl font-bold text-yellow-300 mb-2">Teams Ready</h2>
+      <p class="text-white/60 text-sm mb-4">${S.mode} • Auto-assigned</p>
+      <div class="grid grid-cols-2 gap-3 mb-5 text-left">
+        <div class="bg-pink-500/20 rounded-xl p-3 border border-pink-400/30">
+          <p class="font-bold text-pink-300 text-sm mb-1">Team A (Guessers)</p>
+          ${S.teamA.map(id=>`<div class="text-sm ${id===S.myId?'text-yellow-300 font-bold':''}">• ${S.players[id]?.name||'?'}</div>`).join('')}
+        </div>
+        <div class="bg-cyan-500/20 rounded-xl p-3 border border-cyan-400/30">
+          <p class="font-bold text-cyan-300 text-sm mb-1">Team B (Answerers)</p>
+          ${S.teamB.map(id=>`<div class="text-sm ${id===S.myId?'text-yellow-300 font-bold':''}">• ${S.players[id]?.name||'?'}</div>`).join('')}
+        </div>
+      </div>
+      <p class="text-white/50 text-xs mb-4">Guesser rotates every 15 seconds (Tag)</p>
+      ${S.isHost ? `<button onclick="beginRound()" class="w-full py-3 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold">Start Round 🚀</button>` : `<p class="text-white/60 text-sm">Waiting for host to start...</p>`}
+    </div>`;
+  }
+  else if(S.screen==='game'){
+    const isActiveGuesser = S.activeGuesserId === S.myId;
+    const isAnswererTeam = S.myTeam === 'B';
+    const showWord = isAnswererTeam;
+    const canAsk = isActiveGuesser;
+    const canAnswer = isAnswererTeam;
+
+    h = `
+    <div class="w-full max-w-2xl">
+      <div class="flex justify-between items-center mb-3 text-sm">
+        <span class="text-white/70">${S.mode}</span>
+        <span id="timerDisplay" class="text-2xl font-bold ${S.timeLeft<=30?'text-red-400 timer-urgent':'text-yellow-300'}">${fmt(S.timeLeft)}</span>
+        <span class="text-white/50">Tag: <span id="tagTimer" class="text-yellow-300">${S.tagTimeLeft}s</span></span>
+      </div>
+      <div class="bg-white/10 rounded-xl p-2 mb-3 text-center text-xs">
+        <span class="text-pink-300">Guesser:</span> ${S.players[S.activeGuesserId]?.name||'?'}
+        ${isActiveGuesser ? ' <span class="text-yellow-300 font-bold">(YOU)</span>' : ''}
+        &nbsp;•&nbsp;
+        <span class="text-cyan-300">Answerers:</span> Team B
+      </div>
+      ${showWord ? `
+      <div class="bg-yellow-400/20 border-2 border-yellow-400 rounded-2xl p-3 mb-3 text-center">
+        <p class="text-xs text-yellow-200">Secret word:</p>
+        <p class="text-2xl sm:text-3xl font-extrabold text-yellow-300 tracking-wide">${S.word}</p>
+      </div>` : `
+      <div class="bg-white/10 border border-white/20 rounded-2xl p-3 mb-3 text-center">
+        <p class="text-white/70 text-sm">${isActiveGuesser ? 'You are the active <span class="text-pink-300 font-bold">Guesser</span> – ask!' : 'Waiting for your turn as Guesser...'}</p>
+        <p class="text-xs text-white/50 mt-1">Answer only: Oo • Hindi • Pwede</p>
+      </div>`}
+      <div id="chat" class="bg-black/30 rounded-2xl h-48 sm:h-56 overflow-y-auto p-3 mb-3 space-y-1.5 border border-white/10 text-sm">
+        ${S.messages.map(m=>`
+          <div class="flex ${m.me?'justify-end':'justify-start'}">
+            <div class="max-w-[85%] px-2.5 py-1.5 rounded-xl ${m.type==='answer'?'bg-green-500/30 border border-green-400/40':m.me?'bg-blue-500/40':'bg-white/15'}">
+              <span class="text-[10px] opacity-60">${m.name}:</span> ${m.text}
+            </div>
+          </div>`).join('')}
+      </div>
+      ${canAsk ? `
+      <div class="flex gap-2 mb-2">
+        <input id="qIn" type="text" placeholder="Type your question..." value="${qVal}"
+          class="flex-1 px-3 py-2.5 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-pink-400 text-sm"
+          onkeydown="if(event.key==='Enter')ask()" />
+        <button onclick="ask()" class="px-4 py-2.5 rounded-xl bg-pink-500 hover:bg-pink-400 font-semibold text-sm">Ask</button>
+      </div>
+      <div class="flex gap-2">
+        <input id="gIn" type="text" placeholder="I know the word!" value="${gVal}"
+          class="flex-1 px-3 py-2.5 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400 text-sm"
+          onkeydown="if(event.key==='Enter')guess()" />
+        <button onclick="guess()" class="px-4 py-2.5 rounded-xl bg-yellow-400 text-gray-900 hover:bg-yellow-300 font-bold text-sm">Guess!</button>
+      </div>` : canAnswer ? `
+      <div class="grid grid-cols-3 gap-2">
+        <button onclick="answer('Oo')" class="py-3 rounded-xl bg-green-500 hover:bg-green-400 font-bold shadow">Oo</button>
+        <button onclick="answer('Hindi')" class="py-3 rounded-xl bg-red-500 hover:bg-red-400 font-bold shadow">Hindi</button>
+        <button onclick="answer('Pwede')" class="py-3 rounded-xl bg-yellow-500 hover:bg-yellow-400 text-gray-900 font-bold shadow">Pwede</button>
+      </div>` : `
+      <p class="text-center text-white/50 text-sm py-3">Watching... next tag soon</p>`}
+    </div>`;
+  }
+  else if(S.screen==='result'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 max-w-md w-full shadow-2xl border border-white/20 text-center">
+      ${S.won ? `
+        <div class="text-5xl mb-3">🎉</div>
+        <h2 class="text-2xl font-extrabold text-yellow-300 mb-1">Tama!</h2>
+        <p class="text-white/80 text-sm mb-1">Word: <span class="font-bold text-yellow-300">${S.word}</span></p>
+        <p class="text-xl font-bold text-green-300 mb-5">Time: ${fmt(S.elapsed)}</p>
+      ` : `
+        <div class="text-5xl mb-3">⏰</div>
+        <h2 class="text-xl font-extrabold text-red-400 mb-3 mock-text">${mock()}</h2>
+        <p class="text-white/70 text-sm mb-2">Word was <span class="font-bold text-yellow-300">${S.word}</span></p>
+      `}
+      <div class="space-y-2.5">
+        ${S.isHost ? `<button onclick="restart()" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold">🔄 Restart Round</button>` : ''}
+        <button onclick="leave()" class="w-full py-2.5 rounded-xl bg-white/20 border border-white/30 font-semibold">🏠 Exit to Menu</button>
+      </div>
+    </div>`;
+  }
+  else if(S.screen==='leaderboard'){
+    const top = S.leaderboard.slice(0,3);
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-6 max-w-md w-full shadow-2xl border border-white/20">
+      <h2 class="text-xl font-bold text-yellow-300 mb-4 text-center">🏆 Fastest (Top 3)</h2>
+      <p class="text-center text-white/50 text-xs mb-3">Local on this device</p>
+      ${top.length===0 ? `<p class="text-center text-white/60 py-6">No records yet</p>` :
+        `<div class="space-y-2">${top.map((e,i)=>`
+          <div class="flex items-center gap-3 bg-black/30 rounded-xl p-3 border ${i===0?'border-yellow-400':'border-white/10'}">
+            <div class="text-xl font-bold ${i===0?'text-yellow-300':i===1?'text-gray-300':'text-orange-400'}">${i+1}</div>
+            <div class="flex-1"><p class="font-semibold text-sm">${e.duo}</p><p class="text-xs text-white/60">${e.word||''}</p></div>
+            <div class="text-lg font-bold text-green-300">${fmt(e.time)}</div>
+          </div>`).join('')}</div>`}
+      <button onclick="S.screen='menu';render()" class="w-full mt-5 py-2.5 rounded-xl bg-white/20 border border-white/30 font-semibold text-sm">Back</button>
+    </div>`;
+  }
+
+  app.innerHTML = h;
+
+  if(focused === 'qIn' || focused === 'gIn'){
+    const el = document.getElementById(focused);
+    if(el){ el.focus(); const len = el.value.length; el.setSelectionRange(len,len); }
+  }
+  if(S.screen==='game'){
+    setTimeout(()=>{ const c=document.getElementById('chat'); if(c) c.scrollTop=c.scrollHeight; },30);
+  }
+}
+
+// ---------- PEERJS (hardened) ----------
+function makePeer(){
+  // Explicit config for better reliability
+  return new Peer({
+    debug: 1,
+    config: {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:global.stun.twilio.com:3478' }
+      ]
+    }
+  });
+}
+
+function setNick(){
+  const v = (document.getElementById('nick')?.value||'').trim();
+  if(v.length<2){ alert('At least 2 characters'); return; }
+  S.nickname = v;
+  localStorage.setItem('ph_nick', v);
+  S.screen = 'menu';
+  render();
+}
+
+function createRoom(){
+  S.isHost = true;
+  S.myId = uid();
+  S.players = {};
+  S.players[S.myId] = {id:S.myId, name:S.nickname};
+  S.conns = {};
+  S.statusMsg = '';
+  S.connecting = false;
+
+  if(S.peer) try{ S.peer.destroy(); }catch(e){}
+  S.peer = makePeer();
+
+  S.peer.on('open', id=>{
+    S.roomCode = id;
+    S.screen = 'create';
+    S.statusMsg = '';
+    render();
+  });
+
+  S.peer.on('connection', conn=>{
+    console.log('Incoming connection from', conn.peer);
+    conn.on('open', ()=>{
+      console.log('Connection open with', conn.peer);
+    });
+    conn.on('data', data=>{
+      if(data.type === 'hello'){
+        const pid = data.id;
+        S.conns[pid] = conn;
+        S.players[pid] = {id: pid, name: data.name};
+        // Send welcome + current players
+        try {
+          conn.send({type:'welcome', mode:S.mode, players:S.players, hostId:S.myId});
+        } catch(e){}
+        // Notify everyone
+        broadcast({type:'players', players:S.players});
+        render();
+      } else {
+        handleMsg(data);
+      }
+    });
+    conn.on('close', ()=>{
+      for(const [id,c] of Object.entries(S.conns)){
+        if(c === conn){
+          delete S.conns[id];
+          delete S.players[id];
+          broadcast({type:'players', players:S.players});
+          break;
+        }
+      }
+      render();
+    });
+    conn.on('error', err=>{
+      console.warn('Conn error', err);
+    });
+  });
+
+  S.peer.on('error', err=>{
+    console.error('Peer error', err);
+    S.statusMsg = 'Peer error: ' + (err.type || err.message || err);
+    render();
+  });
+
+  S.peer.on('disconnected', ()=>{
+    S.statusMsg = 'Disconnected from signaling. Trying to reconnect...';
+    render();
+    try { S.peer.reconnect(); } catch(e){}
+  });
+}
+
+function joinRoom(){
+  const code = (document.getElementById('codeIn')?.value || '').trim();
+  if(!code){ alert('Paste the room code'); return; }
+
+  S.isHost = false;
+  S.myId = uid();
+  S.roomCode = code;
+  S.players = {};
+  S.connecting = true;
+  S.statusMsg = '';
+  render();
+
+  if(S.peer) try{ S.peer.destroy(); }catch(e){}
+  S.peer = makePeer();
+
+  let connected = false;
+  const timeout = setTimeout(()=>{
+    if(!connected){
+      S.connecting = false;
+      S.statusMsg = 'Timeout. Check if host is still in the room and code is correct. Try again.';
+      render();
+      try{ S.peer.destroy(); }catch(e){}
+    }
+  }, 15000);
+
+  S.peer.on('open', myPeerId=>{
+    console.log('My peer id', myPeerId, 'connecting to', code);
+    S.conn = S.peer.connect(code, { reliable: true });
+
+    S.conn.on('open', ()=>{
+      connected = true;
+      clearTimeout(timeout);
+      console.log('Connected to host');
+      S.conn.send({type:'hello', id:S.myId, name:S.nickname});
+      // keep connecting flag until welcome
+    });
+
+    S.conn.on('data', data=>{
+      handleMsg(data);
+    });
+
+    S.conn.on('close', ()=>{
+      S.connecting = false;
+      if(S.screen !== 'menu' && S.screen !== 'nickname'){
+        alert('Disconnected from host');
+        leave();
+      }
+    });
+
+    S.conn.on('error', err=>{
+      console.warn('Data conn error', err);
+      S.connecting = false;
+      S.statusMsg = 'Connection failed. Host may be offline or code wrong.';
+      render();
+    });
+  });
+
+  S.peer.on('error', err=>{
+    console.error('Peer error on join', err);
+    clearTimeout(timeout);
+    S.connecting = false;
+    let msg = 'Cannot connect. ';
+    if(err.type === 'peer-unavailable') msg += 'Room code not found or host left.';
+    else if(err.type === 'network') msg += 'Network issue. Try again.';
+    else msg += (err.type || err.message || 'Unknown error');
+    S.statusMsg = msg;
+    render();
+  });
+}
+
+function handleMsg(data){
+  switch(data.type){
+    case 'welcome':
+      S.mode = data.mode;
+      S.players = data.players;
+      S.connecting = false;
+      S.statusMsg = '';
+      S.screen = 'create';
+      render();
+      break;
+    case 'players':
+      S.players = data.players;
+      render();
+      break;
+    case 'lobby':
+      S.teamA = data.teamA;
+      S.teamB = data.teamB;
+      S.myTeam = S.teamA.includes(S.myId) ? 'A' : 'B';
+      S.screen = 'lobby';
+      render();
+      break;
+    case 'start':
+      S.word = data.word;
+      S.activeGuesserId = data.activeGuesserId;
+      S.timeLeft = 120;
+      S.tagTimeLeft = 15;
+      S.messages = [];
+      S.screen = 'game';
+      startTimers(data.startTime);
+      render();
+      break;
+    case 'tag':
+      S.activeGuesserId = data.activeGuesserId;
+      S.tagTimeLeft = 15;
+      render();
+      break;
+    case 'chat':
+      S.messages.push({name:data.name, text:data.text, type:data.msgType||'question', me:false});
+      render();
+      break;
+    case 'guess-ok':
+      S.won = true;
+      S.elapsed = data.elapsed;
+      S.word = data.word;
+      stopTimers();
+      addToLB(data.elapsed, data.word);
+      S.screen = 'result';
+      render();
+      break;
+    case 'guess-wrong':
+      S.messages.push({name:data.name, text:'❌ "'+data.guess+'" is wrong!', type:'guess', me:false});
+      render();
+      break;
+    case 'timeout':
+      S.won = false;
+      S.elapsed = 120;
+      S.word = data.word;
+      stopTimers();
+      S.screen = 'result';
+      render();
+      break;
+    case 'restart':
+      S.screen = 'lobby';
+      stopTimers();
+      render();
+      break;
+  }
+}
+
+function startLobby(){
+  if(!S.isHost) return;
+  const ids = Object.keys(S.players);
+  const needed = MODE_SIZE[S.mode];
+  if(ids.length < needed){ alert('Need '+needed+' players'); return; }
+
+  const half = Math.floor(ids.length / 2);
+  S.teamA = ids.slice(0, half);
+  S.teamB = ids.slice(half);
+  if(S.teamA.length === 0) S.teamA = [ids[0]];
+  if(S.teamB.length === 0) S.teamB = [ids[1] || ids[0]];
+
+  broadcast({type:'lobby', teamA:S.teamA, teamB:S.teamB});
+  S.myTeam = S.teamA.includes(S.myId) ? 'A' : 'B';
+  S.screen = 'lobby';
+  render();
+}
+
+function beginRound(){
+  if(!S.isHost) return;
+  const word = pickWord();
+  const startTime = Date.now();
+  S.activeGuesserId = S.teamA[0];
+  S.word = word;
+  S.timeLeft = 120;
+  S.tagTimeLeft = 15;
+  S.messages = [];
+
+  broadcast({type:'start', word, activeGuesserId:S.activeGuesserId, startTime});
+  S.screen = 'game';
+  startTimers(startTime);
+  render();
+}
+
+function startTimers(startTs){
+  stopTimers();
+  const end = (startTs || Date.now()) + 120000;
+  let tagEnd = Date.now() + 15000;
+
+  S.timer = setInterval(()=>{
+    const left = Math.max(0, Math.ceil((end - Date.now())/1000));
+    S.timeLeft = left;
+    S.tagTimeLeft = Math.max(0, Math.ceil((tagEnd - Date.now())/1000));
+
+    if(left <= 0){
+      stopTimers();
+      if(S.isHost) broadcast({type:'timeout', word:S.word});
+      S.won = false;
+      S.elapsed = 120;
+      S.screen = 'result';
+      render();
+      return;
+    }
+
+    if(S.isHost && S.tagTimeLeft <= 0 && S.teamA.length > 1){
+      const idx = S.teamA.indexOf(S.activeGuesserId);
+      const next = S.teamA[(idx + 1) % S.teamA.length];
+      S.activeGuesserId = next;
+      tagEnd = Date.now() + 15000;
+      S.tagTimeLeft = 15;
+      broadcast({type:'tag', activeGuesserId: next});
+      render();
+    } else {
+      updateTimerOnly();
+    }
+  }, 250);
+}
+
+function stopTimers(){
+  if(S.timer){ clearInterval(S.timer); S.timer = null; }
+}
+
+function ask(){
+  const inp = document.getElementById('qIn');
+  const text = (inp?.value||'').trim();
+  if(!text) return;
+  S.messages.push({name:S.nickname, text, type:'question', me:true});
+  broadcast({type:'chat', name:S.nickname, text, msgType:'question'});
+  if(inp) inp.value = '';
+  render();
+}
+
+function answer(ans){
+  S.messages.push({name:S.nickname, text:ans, type:'answer', me:true});
+  broadcast({type:'chat', name:S.nickname, text:ans, msgType:'answer'});
+  render();
+}
+
+function guess(){
+  const inp = document.getElementById('gIn');
+  const g = (inp?.value||'').trim();
+  if(!g) return;
+  const norm = s => s.toLowerCase().replace(/\s+/g,'');
+  if(norm(g) === norm(S.word)){
+    const elapsed = 120 - S.timeLeft;
+    broadcast({type:'guess-ok', elapsed, word:S.word, name:S.nickname});
+    S.won = true;
+    S.elapsed = elapsed;
+    stopTimers();
+    addToLB(elapsed, S.word);
+    S.screen = 'result';
+    render();
+  } else {
+    S.messages.push({name:S.nickname, text:'❌ "'+g+'" is wrong!', type:'guess', me:true});
+    broadcast({type:'guess-wrong', name:S.nickname, guess:g});
+    if(inp) inp.value = '';
+    render();
+  }
+}
+
+function addToLB(time, word){
+  const duo = Object.values(S.players).map(p=>p.name).sort().join(' + ');
+  S.leaderboard.push({duo, time, word, at:Date.now()});
+  S.leaderboard.sort((a,b)=>a.time-b.time);
+  S.leaderboard = S.leaderboard.slice(0,10);
+  saveLB();
+}
+
+function restart(){
+  if(!S.isHost) return;
+  broadcast({type:'restart'});
+  S.screen = 'lobby';
+  stopTimers();
+  render();
+}
+
+function leave(){
+  stopTimers();
+  try{ if(S.conn) S.conn.close(); }catch(e){}
+  Object.values(S.conns).forEach(c=>{ try{c.close();}catch(e){} });
+  try{ if(S.peer) S.peer.destroy(); }catch(e){}
+  S.conn = null; S.conns = {}; S.peer = null;
+  S.players = {}; S.teamA = []; S.teamB = [];
+  S.connecting = false; S.statusMsg = '';
+  S.roomCode = '';
+  S.screen = 'menu';
+  render();
+}
+
+function copyCode(){
+  navigator.clipboard.writeText(S.roomCode).then(()=>alert('Code copied!')).catch(()=>prompt('Copy this code:', S.roomCode));
+}
+
+if(S.nickname) S.screen = 'menu';
+render();
+
+window.setNick=setNick; window.createRoom=createRoom; window.joinRoom=joinRoom;
+window.startLobby=startLobby; window.beginRound=beginRound;
+window.ask=ask; window.answer=answer; window.guess=guess;
+window.restart=restart; window.leave=leave; window.copyCode=copyCode;
+</script>
+</body>
+</html>
