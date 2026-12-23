@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pinoy Henyo – 2 Player (P2P)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap');
+    body { font-family: 'Poppins', sans-serif; }
+    .card-select { transition: all 0.2s; }
+    .card-select:hover:not(.disabled) { transform: scale(1.03); }
+    .card-select.disabled { opacity: 0.45; pointer-events: none; filter: grayscale(0.7); }
+    .timer-urgent { animation: pulse 0.8s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.55} }
+    .mock-text { animation: bounceIn 0.45s; }
+    @keyframes bounceIn {
+      0%{transform:scale(0.4);opacity:0}
+      70%{transform:scale(1.08)}
+      100%{transform:scale(1);opacity:1}
+    }
+  </style>
+</head>
+<body class="bg-gradient-to-br from-blue-900 via-indigo-900 to-purple-900 min-h-screen text-white">
+  <div id="app" class="min-h-screen flex flex-col items-center justify-center p-4"></div>
+
+<script>
+/* =========================================================
+   PINOY HENYO – Pure Peer-to-Peer (PeerJS)
+   Only needs Vercel (static hosting). No backend / Firebase.
+   ========================================================= */
+
+const WORDS = [
+  // Filipino
+  "Adobo","Sinigang","Lechon","Pancit","Halo-Halo","Balut","Kare-Kare",
+  "Jeepney","Tricycle","Bahay Kubo","Barong Tagalog","Tsinelas","Sari-Sari",
+  "Mangga","Sampaguita","Anahaw","Bayani","Bayanihan","Fiesta","Parol",
+  "Tinikling","Kundiman","Harana","Lola","Lolo","Ate","Kuya",
+  "Mabuhay","Salamat","Pasensya","Gigil","Kilig","Diskarte",
+  "Taho","Turon","Puto","Bibingka","Suman","Longganisa","Tocino",
+  "Bangus","Tilapia","Calamansi","Ube","Niyog","Saging","Langka",
+  "Mayon","Chocolate Hills","Boracay","Palawan","Intramuros","Quiapo",
+  "Manila","Cebu","Davao","Baguio","Vigan","Iloilo","Tacloban",
+  "Aswang","Tikbalang","Kapre","Manananggal","Duwende","Nuno",
+  "Bayong","Payong","Pandesal","Siopao","Siomai","Lumpia",
+  "Buko","Buko Juice","Sago't Gulaman","Fishball","Isaw",
+  "Tito","Tita","Ninong","Ninang","Compadre","Kumare",
+  // Foreign countries / places
+  "Japan","Korea","China","America","Canada","Australia","Spain",
+  "Italy","France","Germany","Brazil","Mexico","Thailand","Vietnam",
+  "Singapore","Malaysia","Indonesia","India","Egypt","Dubai",
+  "Tokyo","Seoul","Beijing","New York","Paris","London","Rome",
+  "Hawaii","Alaska","California","Texas","Florida"
+];
+
+const MOCKS = [
+  "Ang bagal ninyo! Parang antok na antok kayo!",
+  "Hala! 2 minutes na, wala pa rin? Naku naman!",
+  "Bakit ang tagal? Kailangan ba ng dictionary?",
+  "Grabe, even the aswang is faster than you two!",
+  "Timeout na! Balik kayo sa elementary!",
+  "Ang hina ninyo! Practice muna kayo next time!",
+  "Hindi kayo ready! Mas mabilis pa ang jeepney!",
+  "Naku po, sayang ang oras. Next round better!",
+  "Parang natutulog kayo! Gising!",
+  "Walang kwenta! Mas madali pa ang crossword!"
+];
+
+// ---------- STATE ----------
+const S = {
+  screen: 'nickname',
+  nickname: localStorage.getItem('ph_nick') || '',
+  roomCode: '',
+  isHost: false,
+  role: null,
+  opponentName: '',
+  word: '',
+  timeLeft: 120,
+  timer: null,
+  messages: [],
+  won: false,
+  elapsed: 0,
+  roles: { guesser: null, answerer: null },
+  leaderboard: JSON.parse(localStorage.getItem('ph_lb') || '[]'),
+  peer: null,
+  conn: null,
+  connected: false
+};
+
+// ---------- HELPERS ----------
+function pickWord(){ return WORDS[Math.floor(Math.random()*WORDS.length)]; }
+function fmt(s){ return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
+function mock(){ return MOCKS[Math.floor(Math.random()*MOCKS.length)]; }
+function saveLB(){ localStorage.setItem('ph_lb', JSON.stringify(S.leaderboard)); }
+
+function send(msg){
+  if(S.conn && S.conn.open){
+    S.conn.send(msg);
+  }
+}
+
+// ---------- RENDER ----------
+function render(){
+  const app = document.getElementById('app');
+  let h = '';
+
+  if(S.screen==='nickname'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-md w-full shadow-2xl border border-white/20">
+      <div class="text-center mb-6">
+        <h1 class="text-4xl font-extrabold bg-gradient-to-r from-yellow-300 to-orange-400 bg-clip-text text-transparent">🇵🇭 Pinoy Henyo</h1>
+        <p class="text-white/70 mt-2">2-Player • Peer-to-Peer</p>
+      </div>
+      <label class="block text-sm font-medium text-white/80 mb-2">Create your Nickname</label>
+      <input id="nick" type="text" maxlength="16" placeholder="e.g. JuanDelaCruz"
+        class="w-full px-4 py-3 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400 text-lg mb-4"
+        value="${S.nickname}" />
+      <button onclick="setNick()" class="w-full py-3 rounded-xl bg-gradient-to-r from-yellow-400 to-orange-500 text-gray-900 font-bold text-lg hover:from-yellow-300 hover:to-orange-400 transition shadow-lg">
+        Name and Play! 🎮
+      </button>
+      <p class="text-center text-white/50 text-xs mt-6">No login • Pure P2P • Only Vercel needed</p>
+    </div>`;
+  }
+  else if(S.screen==='menu'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-md w-full shadow-2xl border border-white/20">
+      <div class="text-center mb-8">
+        <h1 class="text-3xl font-extrabold text-yellow-300">Kumusta, ${S.nickname}!</h1>
+        <p class="text-white/70 mt-1">Ready to play Pinoy Henyo?</p>
+      </div>
+      <div class="space-y-4">
+        <button onclick="createRoom()" class="w-full py-4 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold text-lg hover:scale-[1.02] transition shadow-lg">
+          🏠 Create Room
+        </button>
+        <button onclick="S.screen='join';render()" class="w-full py-4 rounded-xl bg-gradient-to-r from-blue-400 to-indigo-500 text-white font-bold text-lg hover:scale-[1.02] transition shadow-lg">
+          🔗 Join Room
+        </button>
+        <button onclick="S.screen='leaderboard';render()" class="w-full py-3 rounded-xl bg-white/20 border border-white/30 font-semibold hover:bg-white/30 transition">
+          🏆 Leaderboard (Top 3)
+        </button>
+      </div>
+    </div>`;
+  }
+  else if(S.screen==='create'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-md w-full shadow-2xl border border-white/20 text-center">
+      <h2 class="text-2xl font-bold text-yellow-300 mb-2">Room Ready!</h2>
+      <p class="text-white/70 mb-4">Share this code with your friend</p>
+      <div class="bg-black/40 rounded-2xl py-5 px-3 mb-4">
+        <p class="text-2xl sm:text-3xl font-extrabold tracking-wider text-yellow-300 break-all select-all">${S.roomCode}</p>
+      </div>
+      <button onclick="copyCode()" class="mb-4 px-5 py-2 rounded-lg bg-white/20 hover:bg-white/30 transition text-sm">📋 Copy Code</button>
+      <p class="text-white/60 text-sm mb-3">${S.connected ? '✅ Friend connected!' : 'Waiting for friend to join...'}</p>
+      ${!S.connected ? `
+      <div class="flex justify-center gap-2 mb-4">
+        <div class="w-2 h-2 bg-yellow-400 rounded-full animate-bounce"></div>
+        <div class="w-2 h-2 bg-yellow-400 rounded-full animate-bounce" style="animation-delay:.15s"></div>
+        <div class="w-2 h-2 bg-yellow-400 rounded-full animate-bounce" style="animation-delay:.3s"></div>
+      </div>` : `
+      <button onclick="goRoles()" class="w-full py-3 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold text-lg mb-3">
+        Continue to Roles →
+      </button>`}
+      <button onclick="leave()" class="text-white/50 hover:text-white text-sm underline">Cancel</button>
+    </div>`;
+  }
+  else if(S.screen==='join'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-md w-full shadow-2xl border border-white/20">
+      <h2 class="text-2xl font-bold text-yellow-300 mb-6 text-center">Join a Room</h2>
+      <input id="codeIn" type="text" placeholder="Paste room code here"
+        class="w-full px-4 py-3 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400 text-lg text-center mb-4" />
+      <button onclick="joinRoom()" class="w-full py-3 rounded-xl bg-gradient-to-r from-blue-400 to-indigo-500 text-white font-bold text-lg">
+        Join Room
+      </button>
+      <button onclick="S.screen='menu';render()" class="w-full mt-4 text-white/50 hover:text-white text-sm underline">Back</button>
+    </div>`;
+  }
+  else if(S.screen==='roles'){
+    const gTaken = !!S.roles.guesser;
+    const aTaken = !!S.roles.answerer;
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-lg w-full shadow-2xl border border-white/20">
+      <h2 class="text-2xl font-bold text-yellow-300 mb-2 text-center">Choose Your Role</h2>
+      <p class="text-white/70 text-center mb-6">Once selected, it will be grayed out for the other player.</p>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
+        <div onclick="pickRole('guesser')"
+          class="card-select ${gTaken && S.role!=='guesser' ? 'disabled':''} cursor-pointer bg-gradient-to-br from-pink-500/40 to-rose-600/40 rounded-2xl p-6 border-2 ${S.role==='guesser'?'border-yellow-300':'border-white/20'} text-center">
+          <div class="text-4xl mb-2">🤔</div>
+          <h3 class="font-bold text-lg">Guesser</h3>
+          <p class="text-sm text-white/70 mt-1">Ask questions & guess the word</p>
+          <p class="mt-2 text-xs ${S.role==='guesser'?'text-yellow-300':gTaken?'text-white/50':'text-green-300'}">
+            ${S.role==='guesser'?'You':(gTaken?S.roles.guesser:'Available')}
+          </p>
+        </div>
+        <div onclick="pickRole('answerer')"
+          class="card-select ${aTaken && S.role!=='answerer' ? 'disabled':''} cursor-pointer bg-gradient-to-br from-cyan-500/40 to-blue-600/40 rounded-2xl p-6 border-2 ${S.role==='answerer'?'border-yellow-300':'border-white/20'} text-center">
+          <div class="text-4xl mb-2">💡</div>
+          <h3 class="font-bold text-lg">Answerer</h3>
+          <p class="text-sm text-white/70 mt-1">See the word • Answer Oo / Hindi / Pwede</p>
+          <p class="mt-2 text-xs ${S.role==='answerer'?'text-yellow-300':aTaken?'text-white/50':'text-green-300'}">
+            ${S.role==='answerer'?'You':(aTaken?S.roles.answerer:'Available')}
+          </p>
+        </div>
+      </div>
+      <p class="text-center text-white/50 text-sm mb-3">Both must choose a role</p>
+      ${gTaken && aTaken ? `
+      <button onclick="startGame()" class="w-full py-3 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold text-lg">
+        Start Game! 🚀
+      </button>` : ''}
+      <button onclick="leave()" class="w-full mt-3 text-white/50 hover:text-white text-sm underline">Leave Room</button>
+    </div>`;
+  }
+  else if(S.screen==='game'){
+    const isG = S.role==='guesser';
+    const urgent = S.timeLeft<=30;
+    h = `
+    <div class="w-full max-w-2xl">
+      <div class="flex justify-between items-center mb-4 text-sm">
+        <span class="text-white/70">vs <b class="text-yellow-300">${S.opponentName}</b></span>
+        <span class="text-2xl font-bold ${urgent?'text-red-400 timer-urgent':'text-yellow-300'}">${fmt(S.timeLeft)}</span>
+        <span class="text-white/50">${S.role==='guesser'?'🤔 Guesser':'💡 Answerer'}</span>
+      </div>
+
+      ${!isG ? `
+      <div class="bg-yellow-400/20 border-2 border-yellow-400 rounded-2xl p-4 mb-4 text-center">
+        <p class="text-sm text-yellow-200">Secret word:</p>
+        <p class="text-3xl font-extrabold text-yellow-300 tracking-wide">${S.word}</p>
+      </div>` : `
+      <div class="bg-white/10 border border-white/20 rounded-2xl p-4 mb-4 text-center">
+        <p class="text-white/70">You are the <span class="text-pink-300 font-bold">Guesser</span></p>
+        <p class="text-xs text-white/50 mt-1">Answerer only says: Oo • Hindi • Pwede</p>
+      </div>`}
+
+      <div id="chat" class="bg-black/30 rounded-2xl h-60 overflow-y-auto p-4 mb-4 space-y-2 border border-white/10">
+        ${S.messages.map(m=>`
+          <div class="flex ${m.me?'justify-end':'justify-start'}">
+            <div class="max-w-[80%] px-3 py-2 rounded-xl text-sm ${m.type==='answer'?'bg-green-500/30 border border-green-400/40':m.me?'bg-blue-500/40':'bg-white/15'}">
+              <span class="text-xs opacity-60">${m.name}:</span> ${m.text}
+            </div>
+          </div>`).join('')}
+      </div>
+
+      ${isG ? `
+      <div class="flex gap-2 mb-3">
+        <input id="qIn" type="text" placeholder="Type your question..."
+          class="flex-1 px-4 py-3 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-pink-400"
+          onkeydown="if(event.key==='Enter')ask()" />
+        <button onclick="ask()" class="px-5 py-3 rounded-xl bg-pink-500 hover:bg-pink-400 font-semibold">Ask</button>
+      </div>
+      <div class="flex gap-2">
+        <input id="gIn" type="text" placeholder="I know the word!"
+          class="flex-1 px-4 py-3 rounded-xl bg-white/20 border border-white/30 text-white placeholder-white/50 focus:outline-none focus:ring-2 focus:ring-yellow-400"
+          onkeydown="if(event.key==='Enter')guess()" />
+        <button onclick="guess()" class="px-5 py-3 rounded-xl bg-yellow-400 text-gray-900 hover:bg-yellow-300 font-bold">Guess!</button>
+      </div>` : `
+      <div class="grid grid-cols-3 gap-3">
+        <button onclick="answer('Oo')" class="py-4 rounded-xl bg-green-500 hover:bg-green-400 font-bold text-lg shadow-lg">Oo</button>
+        <button onclick="answer('Hindi')" class="py-4 rounded-xl bg-red-500 hover:bg-red-400 font-bold text-lg shadow-lg">Hindi</button>
+        <button onclick="answer('Pwede')" class="py-4 rounded-xl bg-yellow-500 hover:bg-yellow-400 text-gray-900 font-bold text-lg shadow-lg">Pwede</button>
+      </div>
+      <p class="text-center text-white/50 text-xs mt-3">Only these three answers allowed!</p>`}
+    </div>`;
+  }
+  else if(S.screen==='result'){
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-md w-full shadow-2xl border border-white/20 text-center">
+      ${S.won ? `
+        <div class="text-6xl mb-4">🎉</div>
+        <h2 class="text-3xl font-extrabold text-yellow-300 mb-2">Tama!</h2>
+        <p class="text-white/80 mb-1">The word was <span class="font-bold text-yellow-300">${S.word}</span></p>
+        <p class="text-2xl font-bold text-green-300 mb-6">Time: ${fmt(S.elapsed)}</p>
+      ` : `
+        <div class="text-6xl mb-4">⏰</div>
+        <h2 class="text-2xl font-extrabold text-red-400 mb-4 mock-text">${mock()}</h2>
+        <p class="text-white/70 mb-2">The word was <span class="font-bold text-yellow-300">${S.word}</span></p>
+      `}
+      <div class="space-y-3 mt-6">
+        <button onclick="restart()" class="w-full py-3 rounded-xl bg-gradient-to-r from-green-400 to-emerald-500 text-gray-900 font-bold text-lg">
+          🔄 Restart (Roles again)
+        </button>
+        <button onclick="leave()" class="w-full py-3 rounded-xl bg-white/20 border border-white/30 font-semibold hover:bg-white/30">
+          🏠 Exit to Main Menu
+        </button>
+      </div>
+    </div>`;
+  }
+  else if(S.screen==='leaderboard'){
+    const top = S.leaderboard.slice(0,3);
+    h = `
+    <div class="bg-white/10 backdrop-blur-lg rounded-3xl p-8 max-w-md w-full shadow-2xl border border-white/20">
+      <h2 class="text-2xl font-bold text-yellow-300 mb-6 text-center">🏆 Fastest Duos (Top 3)</h2>
+      <p class="text-center text-white/50 text-xs mb-4">Stored locally on this device (pure P2P)</p>
+      ${top.length===0 ? `<p class="text-center text-white/60 py-8">No records yet. Be the first!</p>` :
+        `<div class="space-y-3">${top.map((e,i)=>`
+          <div class="flex items-center gap-4 bg-black/30 rounded-xl p-4 border ${i===0?'border-yellow-400':'border-white/10'}">
+            <div class="text-2xl font-bold ${i===0?'text-yellow-300':i===1?'text-gray-300':'text-orange-400'}">${i+1}</div>
+            <div class="flex-1">
+              <p class="font-semibold">${e.duo}</p>
+              <p class="text-sm text-white/60">${e.word||''}</p>
+            </div>
+            <div class="text-xl font-bold text-green-300">${fmt(e.time)}</div>
+          </div>`).join('')}</div>`}
+      <button onclick="S.screen='menu';render()" class="w-full mt-6 py-3 rounded-xl bg-white/20 border border-white/30 font-semibold hover:bg-white/30">
+        Back to Menu
+      </button>
+    </div>`;
+  }
+
+  app.innerHTML = h;
+
+  if(S.screen==='game'){
+    setTimeout(()=>{
+      const c = document.getElementById('chat');
+      if(c) c.scrollTop = c.scrollHeight;
+    },40);
+  }
+}
+
+// ---------- ACTIONS ----------
+function setNick(){
+  const v = (document.getElementById('nick')?.value||'').trim();
+  if(v.length<2){ alert('Nickname must be at least 2 characters'); return; }
+  S.nickname = v;
+  localStorage.setItem('ph_nick', v);
+  S.screen = 'menu';
+  render();
+}
+
+function createRoom(){
+  S.isHost = true;
+  S.roles = {guesser:null, answerer:null};
+  S.messages = [];
+  S.role = null;
+  S.connected = false;
+  S.opponentName = '';
+
+  S.peer = new Peer({debug:0});
+  S.peer.on('open', id=>{
+    S.roomCode = id;
+    S.screen = 'create';
+    render();
+  });
+  S.peer.on('connection', conn=>{
+    setupConn(conn);
+  });
+  S.peer.on('error', err=>{
+    console.error(err);
+    alert('Connection error: ' + (err.type || err));
+  });
+}
+
+function joinRoom(){
+  const code = (document.getElementById('codeIn')?.value||'').trim();
+  if(!code){ alert('Please paste the room code'); return; }
+
+  S.isHost = false;
+  S.roomCode = code;
+  S.roles = {guesser:null, answerer:null};
+  S.messages = [];
+  S.role = null;
+
+  S.peer = new Peer({debug:0});
+  S.peer.on('open', ()=>{
+    const conn = S.peer.connect(code, {reliable:true});
+    setupConn(conn);
+  });
+  S.peer.on('error', err=>{
+    console.error(err);
+    alert('Cannot connect. Check the code and make sure the host is online.\n' + (err.type || err));
+  });
+}
+
+function setupConn(conn){
+  S.conn = conn;
+  conn.on('open', ()=>{
+    S.connected = true;
+    send({type:'hello', name:S.nickname});
+    render();
+  });
+  conn.on('data', data=>{
+    handleMsg(data);
+  });
+  conn.on('close', ()=>{
+    S.connected = false;
+    if(S.screen!=='menu' && S.screen!=='nickname'){
+      alert('Opponent disconnected.');
+      leave();
+    }
+  });
+}
+
+function handleMsg(data){
+  switch(data.type){
+    case 'hello':
+      S.opponentName = data.name;
+      send({type:'hello-ack', name:S.nickname});
+      if(S.screen==='create' || S.screen==='join'){
+        S.screen = 'roles';
+      }
+      render();
+      break;
+    case 'hello-ack':
+      S.opponentName = data.name;
+      if(S.screen==='create' || S.screen==='join'){
+        S.screen = 'roles';
+      }
+      render();
+      break;
+    case 'role':
+      S.roles[data.role] = data.name;
+      if(data.prev) S.roles[data.prev] = null;
+      if(data.name === S.nickname) S.role = data.role;
+      render();
+      break;
+    case 'start':
+      S.word = data.word;
+      S.timeLeft = 120;
+      S.messages = [];
+      S.screen = 'game';
+      startTimer(data.startTime);
+      render();
+      break;
+    case 'chat':
+      S.messages.push({name:data.name, text:data.text, type:data.msgType||'question', me:false});
+      render();
+      break;
+    case 'guess-ok':
+      S.won = true;
+      S.elapsed = data.elapsed;
+      S.word = data.word;
+      stopTimer();
+      addToLB(data.elapsed, data.word);
+      S.screen = 'result';
+      render();
+      break;
+    case 'guess-wrong':
+      S.messages.push({name:data.name, text:'❌ "'+data.guess+'" is wrong!', type:'guess', me:false});
+      render();
+      break;
+    case 'timeout':
+      S.won = false;
+      S.elapsed = 120;
+      S.word = data.word;
+      stopTimer();
+      S.screen = 'result';
+      render();
+      break;
+    case 'restart':
+      S.roles = {guesser:null, answerer:null};
+      S.role = null;
+      S.messages = [];
+      S.word = '';
+      S.timeLeft = 120;
+      S.won = false;
+      stopTimer();
+      S.screen = 'roles';
+      render();
+      break;
+  }
+}
+
+function goRoles(){
+  S.screen = 'roles';
+  render();
+}
+
+function pickRole(role){
+  if(S.roles[role] && S.roles[role] !== S.nickname) return;
+  const prev = S.role;
+  if(prev && prev !== role) S.roles[prev] = null;
+  S.roles[role] = S.nickname;
+  S.role = role;
+  send({type:'role', role, name:S.nickname, prev});
+  render();
+}
+
+function startGame(){
+  if(!S.roles.guesser || !S.roles.answerer) return;
+  const word = pickWord();
+  const startTime = Date.now();
+  S.word = word;
+  send({type:'start', word, startTime});
+  S.timeLeft = 120;
+  S.messages = [];
+  S.screen = 'game';
+  startTimer(startTime);
+  render();
+}
+
+function startTimer(startTs){
+  stopTimer();
+  const end = (startTs||Date.now()) + 120000;
+  S.timer = setInterval(()=>{
+    const left = Math.max(0, Math.ceil((end - Date.now())/1000));
+    S.timeLeft = left;
+    if(left<=0){
+      stopTimer();
+      send({type:'timeout', word:S.word});
+      S.won = false;
+      S.elapsed = 120;
+      S.screen = 'result';
+      render();
+    } else {
+      render();
+    }
+  },1000);
+}
+
+function stopTimer(){
+  if(S.timer){ clearInterval(S.timer); S.timer = null; }
+}
+
+function ask(){
+  const inp = document.getElementById('qIn');
+  const text = (inp?.value||'').trim();
+  if(!text) return;
+  S.messages.push({name:S.nickname, text, type:'question', me:true});
+  send({type:'chat', name:S.nickname, text, msgType:'question'});
+  inp.value = '';
+  render();
+}
+
+function answer(ans){
+  S.messages.push({name:S.nickname, text:ans, type:'answer', me:true});
+  send({type:'chat', name:S.nickname, text:ans, msgType:'answer'});
+  render();
+}
+
+function guess(){
+  const inp = document.getElementById('gIn');
+  const g = (inp?.value||'').trim();
+  if(!g) return;
+  const norm = s => s.toLowerCase().replace(/\s+/g,'');
+  if(norm(g) === norm(S.word)){
+    const elapsed = 120 - S.timeLeft;
+    send({type:'guess-ok', elapsed, word:S.word, name:S.nickname});
+    S.won = true;
+    S.elapsed = elapsed;
+    stopTimer();
+    addToLB(elapsed, S.word);
+    S.screen = 'result';
+    render();
+  } else {
+    S.messages.push({name:S.nickname, text:'❌ "'+g+'" is wrong!', type:'guess', me:true});
+    send({type:'guess-wrong', name:S.nickname, guess:g});
+    inp.value = '';
+    render();
+  }
+}
+
+function addToLB(time, word){
+  const duo = [S.nickname, S.opponentName].sort().join(' & ');
+  S.leaderboard.push({duo, time, word, at:Date.now()});
+  S.leaderboard.sort((a,b)=>a.time-b.time);
+  S.leaderboard = S.leaderboard.slice(0,10);
+  saveLB();
+}
+
+function restart(){
+  send({type:'restart'});
+  S.roles = {guesser:null, answerer:null};
+  S.role = null;
+  S.messages = [];
+  S.word = '';
+  S.timeLeft = 120;
+  S.won = false;
+  stopTimer();
+  S.screen = 'roles';
+  render();
+}
+
+function leave(){
+  stopTimer();
+  if(S.conn){ try{S.conn.close();}catch(e){} }
+  if(S.peer){ try{S.peer.destroy();}catch(e){} }
+  S.conn = null;
+  S.peer = null;
+  S.connected = false;
+  S.roomCode = '';
+  S.role = null;
+  S.roles = {guesser:null, answerer:null};
+  S.messages = [];
+  S.word = '';
+  S.opponentName = '';
+  S.screen = 'menu';
+  render();
+}
+
+function copyCode(){
+  navigator.clipboard.writeText(S.roomCode).then(()=>alert('Code copied!')).catch(()=>prompt('Copy this:', S.roomCode));
+}
+
+// boot
+if(S.nickname) S.screen = 'menu';
+render();
+
+// expose
+window.setNick = setNick;
+window.createRoom = createRoom;
+window.joinRoom = joinRoom;
+window.pickRole = pickRole;
+window.startGame = startGame;
+window.ask = ask;
+window.answer = answer;
+window.guess = guess;
+window.restart = restart;
+window.leave = leave;
+window.copyCode = copyCode;
+window.goRoles = goRoles;
+</script>
+</body>
+</html>
